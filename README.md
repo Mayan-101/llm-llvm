@@ -8,8 +8,10 @@ i got GeMM and GeMV about 95-100% MKL
 Milestones
 - [x] GeMM
 - [x] GeMV
-- [ ] DeltaNet Attn -> Flash Linear Attn
-- [ ] Gated Attn -> FlashAttn
+- [X] DeltaNet Attn Decode
+- [ ] DeltaNet Attn PreFill
+- [ ] Gated Attn Decode
+- [ ] Gated Attn Prefill
 - [ ] RMSNorm
 - [ ] GQA
 - [ ] SwiGLU
