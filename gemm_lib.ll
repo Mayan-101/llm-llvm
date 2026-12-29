@@ -109,39 +109,41 @@ exit: ; TATA, BYE BYE KHATAM
   ret void
 }
 
-; Packing function for A martix to tile (Mb x Kb), 
-define void @pack_a(ptr noalias %a_src, ptr noalias %pack_a, i64 %mb, i64 %kb, i64 %K) #0 {
-entry: ; enter the function
+; Packing function for A matrix to tile (Mb x Kb), 6x8 AVX2 in-lane transpose
+define internal void @pack_a(ptr noalias readonly %a_src, ptr noalias writeonly %pack_a, i64 %mb, i64 %kb, i64 %K) #0 {
+entry:
   br label %i.header
 
-i.header: ; outer for loop -> (i = 0; i < Mb; i += 6)
+i.header:
   %i    = phi i64 [ 0, %entry ],       [ %i.next, %i.latch ]
   %dst  = phi ptr [ %pack_a, %entry ], [ %dst.next, %i.latch ]
   %cond = icmp slt i64 %i, %mb
   br i1 %cond, label %i.check, label %exit
 
-i.check: ;check whether the remaining elements are Mb - i > 6 
+i.check:
   %rem    = sub i64 %mb, %i
   %is_ful = icmp sge i64 %rem, 6
   %i_off  = mul i64 %i, %K
   %r0     = getelementptr inbounds float, ptr %a_src, i64 %i_off
   br i1 %is_ful, label %full.prep, label %part.k.header
 
-full.prep: ;fetch the 6 pointers
-  %r1 = getelementptr inbounds float, ptr %r0, i64 %K
-  %r2 = getelementptr inbounds float, ptr %r1, i64 %K
-  %r3 = getelementptr inbounds float, ptr %r2, i64 %K
-  %r4 = getelementptr inbounds float, ptr %r3, i64 %K
-  %r5 = getelementptr inbounds float, ptr %r4, i64 %K
-  br label %full.k.header
+full.prep:
+  %r1  = getelementptr inbounds float, ptr %r0, i64 %K
+  %r2  = getelementptr inbounds float, ptr %r1, i64 %K
+  %r3  = getelementptr inbounds float, ptr %r2, i64 %K
+  %r4  = getelementptr inbounds float, ptr %r3, i64 %K
+  %r5  = getelementptr inbounds float, ptr %r4, i64 %K
+  %kb8 = and i64 %kb, -8
+  br label %full.k8.header
 
-full.k.header: ;inner k loop -> for (k = 0; k < Kb ; k++)
-  %k     = phi i64 [ 0, %full.prep ],    [ %k.next, %full.k.body ]
-  %dp    = phi ptr [ %dst, %full.prep ], [ %dp.next, %full.k.body ]
-  %kcond = icmp slt i64 %k, %kb
-  br i1 %kcond, label %full.k.body, label %i.latch
+; Main vectorized 6x8 transpose loop: 6 loads, 10 in-lane shuffles, 16 stores per 8 k-steps
+full.k8.header:
+  %k      = phi i64 [ 0, %full.prep ],    [ %k.next, %full.k8.body ]
+  %dp     = phi ptr [ %dst, %full.prep ], [ %dp.next, %full.k8.body ]
+  %k8cond = icmp slt i64 %k, %kb8
+  br i1 %k8cond, label %full.k8.body, label %full.k1.header
 
-full.k.body: ; load all 6 pointers on dst
+full.k8.body:
   %p0 = getelementptr inbounds float, ptr %r0, i64 %k
   %p1 = getelementptr inbounds float, ptr %r1, i64 %k
   %p2 = getelementptr inbounds float, ptr %r2, i64 %k
@@ -149,38 +151,138 @@ full.k.body: ; load all 6 pointers on dst
   %p4 = getelementptr inbounds float, ptr %r4, i64 %k
   %p5 = getelementptr inbounds float, ptr %r5, i64 %k
 
-  %v0 = load float, ptr %p0, align 4
-  %v1 = load float, ptr %p1, align 4
-  %v2 = load float, ptr %p2, align 4
-  %v3 = load float, ptr %p3, align 4
-  %v4 = load float, ptr %p4, align 4
-  %v5 = load float, ptr %p5, align 4
+  %v0 = load <8 x float>, ptr %p0, align 4
+  %v1 = load <8 x float>, ptr %p1, align 4
+  %v2 = load <8 x float>, ptr %p2, align 4
+  %v3 = load <8 x float>, ptr %p3, align 4
+  %v4 = load <8 x float>, ptr %p4, align 4
+  %v5 = load <8 x float>, ptr %p5, align 4
 
-  ;essentially store it as transpose A[i..i+5][] -> pack[][0..5]
-  %d1 = getelementptr inbounds float, ptr %dp, i64 1
-  %d2 = getelementptr inbounds float, ptr %dp, i64 2
-  %d3 = getelementptr inbounds float, ptr %dp, i64 3
-  %d4 = getelementptr inbounds float, ptr %dp, i64 4
-  %d5 = getelementptr inbounds float, ptr %dp, i64 5
+  ; Stage 1: in-lane vunpcklps / vunpckhps on row pairs (0,1), (2,3), (4,5)
+  %t0 = shufflevector <8 x float> %v0, <8 x float> %v1, <8 x i32> <i32 0, i32 8, i32 1, i32 9, i32 4, i32 12, i32 5, i32 13>
+  %t1 = shufflevector <8 x float> %v0, <8 x float> %v1, <8 x i32> <i32 2, i32 10, i32 3, i32 11, i32 6, i32 14, i32 7, i32 15>
+  %t2 = shufflevector <8 x float> %v2, <8 x float> %v3, <8 x i32> <i32 0, i32 8, i32 1, i32 9, i32 4, i32 12, i32 5, i32 13>
+  %t3 = shufflevector <8 x float> %v2, <8 x float> %v3, <8 x i32> <i32 2, i32 10, i32 3, i32 11, i32 6, i32 14, i32 7, i32 15>
+  %t4 = shufflevector <8 x float> %v4, <8 x float> %v5, <8 x i32> <i32 0, i32 8, i32 1, i32 9, i32 4, i32 12, i32 5, i32 13>
+  %t5 = shufflevector <8 x float> %v4, <8 x float> %v5, <8 x i32> <i32 2, i32 10, i32 3, i32 11, i32 6, i32 14, i32 7, i32 15>
 
-  store float %v0, ptr %dp, align 4
-  store float %v1, ptr %d1, align 4
-  store float %v2, ptr %d2, align 4
-  store float %v3, ptr %d3, align 4
-  store float %v4, ptr %d4, align 4
-  store float %v5, ptr %d5, align 4
+  ; Stage 2: in-lane vunpcklpd / vunpckhpd to complete 4x4 transposes for rows 0..3
+  ; Low 128b lane holds cols 0..3; high 128b lane holds cols 4..7
+  %c04 = shufflevector <8 x float> %t0, <8 x float> %t2, <8 x i32> <i32 0, i32 1, i32 8, i32 9, i32 4, i32 5, i32 12, i32 13>
+  %c15 = shufflevector <8 x float> %t0, <8 x float> %t2, <8 x i32> <i32 2, i32 3, i32 10, i32 11, i32 6, i32 7, i32 14, i32 15>
+  %c26 = shufflevector <8 x float> %t1, <8 x float> %t3, <8 x i32> <i32 0, i32 1, i32 8, i32 9, i32 4, i32 5, i32 12, i32 13>
+  %c37 = shufflevector <8 x float> %t1, <8 x float> %t3, <8 x i32> <i32 2, i32 3, i32 10, i32 11, i32 6, i32 7, i32 14, i32 15>
 
-  %dp.next = getelementptr float, ptr %dp, i64 6
-  %k.next  = add i64 %k, 1
-  br label %full.k.header
+  ; Split rows 4..5 once into 128-bit halves (low = cols 0..3, high = cols 4..7)
+  %t4_lo = shufflevector <8 x float> %t4, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %t4_hi = shufflevector <8 x float> %t4, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+  %t5_lo = shufflevector <8 x float> %t5, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %t5_hi = shufflevector <8 x float> %t5, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
 
-part.k.header: ; Edge cases
+  ; Extract 8 transposed columns (rows 0..3 as <4 x float>, rows 4..5 as <2 x float>)
+  %c0_lo = shufflevector <8 x float> %c04, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %c4_lo = shufflevector <8 x float> %c04, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+  %c1_lo = shufflevector <8 x float> %c15, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %c5_lo = shufflevector <8 x float> %c15, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+  %c2_lo = shufflevector <8 x float> %c26, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %c6_lo = shufflevector <8 x float> %c26, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+  %c3_lo = shufflevector <8 x float> %c37, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %c7_lo = shufflevector <8 x float> %c37, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+
+  %c0_hi = shufflevector <4 x float> %t4_lo, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %c1_hi = shufflevector <4 x float> %t4_lo, <4 x float> poison, <2 x i32> <i32 2, i32 3>
+  %c2_hi = shufflevector <4 x float> %t5_lo, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %c3_hi = shufflevector <4 x float> %t5_lo, <4 x float> poison, <2 x i32> <i32 2, i32 3>
+  %c4_hi = shufflevector <4 x float> %t4_hi, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %c5_hi = shufflevector <4 x float> %t4_hi, <4 x float> poison, <2 x i32> <i32 2, i32 3>
+  %c6_hi = shufflevector <4 x float> %t5_hi, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %c7_hi = shufflevector <4 x float> %t5_hi, <4 x float> poison, <2 x i32> <i32 2, i32 3>
+
+  ; Store 48 floats (192 bytes) sequentially
+  %d4  = getelementptr inbounds float, ptr %dp, i64 4
+  %d6  = getelementptr inbounds float, ptr %dp, i64 6
+  %d10 = getelementptr inbounds float, ptr %dp, i64 10
+  %d12 = getelementptr inbounds float, ptr %dp, i64 12
+  %d16 = getelementptr inbounds float, ptr %dp, i64 16
+  %d18 = getelementptr inbounds float, ptr %dp, i64 18
+  %d22 = getelementptr inbounds float, ptr %dp, i64 22
+  %d24 = getelementptr inbounds float, ptr %dp, i64 24
+  %d28 = getelementptr inbounds float, ptr %dp, i64 28
+  %d30 = getelementptr inbounds float, ptr %dp, i64 30
+  %d34 = getelementptr inbounds float, ptr %dp, i64 34
+  %d36 = getelementptr inbounds float, ptr %dp, i64 36
+  %d40 = getelementptr inbounds float, ptr %dp, i64 40
+  %d42 = getelementptr inbounds float, ptr %dp, i64 42
+  %d46 = getelementptr inbounds float, ptr %dp, i64 46
+
+  store <4 x float> %c0_lo, ptr %dp,  align 4
+  store <2 x float> %c0_hi, ptr %d4,  align 4
+  store <4 x float> %c1_lo, ptr %d6,  align 4
+  store <2 x float> %c1_hi, ptr %d10, align 4
+  store <4 x float> %c2_lo, ptr %d12, align 4
+  store <2 x float> %c2_hi, ptr %d16, align 4
+  store <4 x float> %c3_lo, ptr %d18, align 4
+  store <2 x float> %c3_hi, ptr %d22, align 4
+  store <4 x float> %c4_lo, ptr %d24, align 4
+  store <2 x float> %c4_hi, ptr %d28, align 4
+  store <4 x float> %c5_lo, ptr %d30, align 4
+  store <2 x float> %c5_hi, ptr %d34, align 4
+  store <4 x float> %c6_lo, ptr %d36, align 4
+  store <2 x float> %c6_hi, ptr %d40, align 4
+  store <4 x float> %c7_lo, ptr %d42, align 4
+  store <2 x float> %c7_hi, ptr %d46, align 4
+
+  %dp.next = getelementptr float, ptr %dp, i64 48
+  %k.next  = add i64 %k, 8
+  br label %full.k8.header, !llvm.loop !0
+
+; Scalar remainder loop (0..7 leftover k-steps)
+full.k1.header:
+  %k1     = phi i64 [ %k, %full.k8.header ],  [ %k1.next, %full.k1.body ]
+  %dp1    = phi ptr [ %dp, %full.k8.header ], [ %dp1.next, %full.k1.body ]
+  %k1cond = icmp slt i64 %k1, %kb
+  br i1 %k1cond, label %full.k1.body, label %i.latch
+
+full.k1.body:
+  %s0  = getelementptr inbounds float, ptr %r0, i64 %k1
+  %s1  = getelementptr inbounds float, ptr %r1, i64 %k1
+  %s2  = getelementptr inbounds float, ptr %r2, i64 %k1
+  %s3  = getelementptr inbounds float, ptr %r3, i64 %k1
+  %s4  = getelementptr inbounds float, ptr %r4, i64 %k1
+  %s5  = getelementptr inbounds float, ptr %r5, i64 %k1
+
+  %sv0 = load float, ptr %s0, align 4
+  %sv1 = load float, ptr %s1, align 4
+  %sv2 = load float, ptr %s2, align 4
+  %sv3 = load float, ptr %s3, align 4
+  %sv4 = load float, ptr %s4, align 4
+  %sv5 = load float, ptr %s5, align 4
+
+  %sd1 = getelementptr inbounds float, ptr %dp1, i64 1
+  %sd2 = getelementptr inbounds float, ptr %dp1, i64 2
+  %sd3 = getelementptr inbounds float, ptr %dp1, i64 3
+  %sd4 = getelementptr inbounds float, ptr %dp1, i64 4
+  %sd5 = getelementptr inbounds float, ptr %dp1, i64 5
+
+  store float %sv0, ptr %dp1, align 4
+  store float %sv1, ptr %sd1, align 4
+  store float %sv2, ptr %sd2, align 4
+  store float %sv3, ptr %sd3, align 4
+  store float %sv4, ptr %sd4, align 4
+  store float %sv5, ptr %sd5, align 4
+
+  %dp1.next = getelementptr float, ptr %dp1, i64 6
+  %k1.next  = add i64 %k1, 1
+  br label %full.k1.header, !llvm.loop !2
+
+; Partial M-tail (1..5 rows, zero-padded to 6)
+part.k.header:
   %pk     = phi i64 [ 0, %i.check ],    [ %pk.next, %part.k.latch ]
   %pdp    = phi ptr [ %dst, %i.check ], [ %pdp.next, %part.k.latch ]
   %pkcond = icmp slt i64 %pk, %kb
   br i1 %pkcond, label %part.r.header, label %i.latch
 
-part.r.header: ;
+part.r.header:
   %r     = phi i64 [ 0, %part.k.header ], [ %r.next, %part.r.store ]
   %rcond = icmp slt i64 %r, 6
   br i1 %rcond, label %part.r.check, label %part.k.latch
@@ -209,7 +311,7 @@ part.k.latch:
   br label %part.k.header
 
 i.latch:
-  %dst.next = phi ptr [ %dp, %full.k.header ], [ %pdp, %part.k.header ]
+  %dst.next = phi ptr [ %dp1, %full.k1.header ], [ %pdp, %part.k.header ]
   %i.next   = add i64 %i, 6
   br label %i.header
 
@@ -975,15 +1077,15 @@ usage_err:
 parse_args:
   %p_argv1 = getelementptr inbounds ptr, ptr %argv, i64 1
   %arg1    = load ptr, ptr %p_argv1, align 8
-  %NC      = call i64 @atoll(ptr %arg1)
+  %NC      = call i64 @atoll(ptr %arg1) ; magic number 2048
 
   %p_argv2 = getelementptr inbounds ptr, ptr %argv, i64 2
   %arg2    = load ptr, ptr %p_argv2, align 8
-  %MC      = call i64 @atoll(ptr %arg2)
+  %MC      = call i64 @atoll(ptr %arg2) ; magic number 288
 
   %p_argv3 = getelementptr inbounds ptr, ptr %argv, i64 3
   %arg3    = load ptr, ptr %p_argv3, align 8
-  %KC      = call i64 @atoll(ptr %arg3)
+  %KC      = call i64 @atoll(ptr %arg3) ; magic number 384
 
   %nc_pos  = icmp sgt i64 %NC, 0
   %mc_pos  = icmp sgt i64 %MC, 0
@@ -1040,3 +1142,6 @@ run:
 }
 
 attributes #0 = { "target-features"="+avx2,+fma" }
+!0 = distinct !{!0, !1}
+!1 = !{!"llvm.loop.vectorize.enable", i1 false}
+!2 = distinct !{!2, !1}
