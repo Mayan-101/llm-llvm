@@ -1,2 +1,7 @@
+*.bc
 *.o
 *.s
+*.a
+*.so
+*.gguf
+build/

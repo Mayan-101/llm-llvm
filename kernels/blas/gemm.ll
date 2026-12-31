@@ -85,7 +85,6 @@ part.k.lo: ; lower masked load
   br i1 %has_hi, label %part.k.hi, label %part.k.store
 
 part.k.hi: ; higher masked load
-
   %psp1   = getelementptr inbounds float, ptr %psp, i64 8
   %pv1_ld = call <8 x float> @llvm.masked.load.v8f32.p0(ptr %psp1, i32 4, <8 x i1> %m1, <8 x float> zeroinitializer)
   br label %part.k.store

@@ -10,13 +10,16 @@ Milestones
 - [x] GeMV
 - [X] DeltaNet Attn Decode
 - [X] DeltaNet Attn PreFill
-- [ ] Gated Attn Decode
-- [ ] Gated Attn Prefill
-- [ ] RMSNorm
-- [ ] GQA
-- [ ] SwiGLU
-- [ ] 1D Conv
-- [ ] Embedding Lookup
+- [X] Gated Attn Decode
+- [X] Gated Attn Prefill
+- [X] RMSNorm
+- [X] GQA
+- [X] SwiGLU
+- [X] 1D Conv
+- [X] Embedding Lookup
+
+The original target is have to no libc 
+
 
 If I can get the Vision part
 - [ ] 3D Conv
