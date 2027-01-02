@@ -16,6 +16,15 @@ void gemm_mt(float *a, float *b, float *c,
 void gemv_single(float *w, float *x, float *y, int64_t N, int64_t K);
 void gemv_mt(float *w, float *x, float *y, int64_t N, int64_t K, int64_t nthreads);
 
+float fast_exp_s(float x);
+float fast_log_f32(float x);
+float fast_sigmoid_f32(float x);
+
+void   transpose_2d(const float *src, float *dst, int64_t rows, int64_t cols);
+
+// RoPE table init (kernels/ops/rope.ll)
+void init_rope(float *cos_tab, float *sin_tab,
+               int64_t max_seq, int64_t rope_dim, float rope_theta);
 // Core ops (kernels/ops/)
 void rmsnorm_f32(const float *x, const float *w, float *out,
                  int64_t rows, int64_t cols, float eps, int32_t add_one);

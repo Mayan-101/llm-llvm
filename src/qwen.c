@@ -16,15 +16,9 @@ static float *alloc64(size_t elems) {
   return p;
 }
 
-static inline float sigmoid_s(float x) {
-  if (x < -80.0f) return 0.0f;
-  if (x >  80.0f) return 1.0f;
-  return 1.0f / (1.0f + expf(-x));
-}
-
 static inline float softplus_s(float x) {
   if (x > 20.0f) return x;
-  return log1pf(expf(x));
+  return fast_log_f32(1.0f + fast_exp_s(x));
 }
 
 static void linear_f32(const float *X, const float *W, float *Y,
@@ -37,10 +31,7 @@ static void linear_f32(const float *X, const float *W, float *Y,
     }
     return;
   }
-  for (int64_t r = 0; r < out_d; r++) {
-    const float *wr = W + r * in_d;
-    for (int64_t c = 0; c < in_d; c++) wt_scratch[c * out_d + r] = wr[c];
-  }
+  transpose_2d(W, wt_scratch, out_d, in_d);
   memset(Y, 0, (size_t)N * (size_t)out_d * sizeof(float));
   int64_t Nc = ((out_d + 15) & ~15LL); if (Nc > 2048) Nc = 2048;
   int64_t Mc = (((N + 5) / 6) * 6);    if (Mc > 288)  Mc = 288;
@@ -52,14 +43,8 @@ static void qwen35_init_rope(Qwen35Model *m) {
   int64_t half = m->cfg.rope_dim / 2;
   m->cos_tab = alloc64((size_t)m->cfg.max_seq * (size_t)half);
   m->sin_tab = alloc64((size_t)m->cfg.max_seq * (size_t)half);
-  for (int64_t p = 0; p < m->cfg.max_seq; p++) {
-    for (int64_t i = 0; i < half; i++) {
-      double inv_freq = 1.0 / pow(m->cfg.rope_theta, (2.0 * (double)i) / (double)m->cfg.rope_dim);
-      double ang = (double)p * inv_freq;
-      m->cos_tab[p * half + i] = (float)cos(ang);
-      m->sin_tab[p * half + i] = (float)sin(ang);
-    }
-  }
+  init_rope(m->cos_tab, m->sin_tab, m->cfg.max_seq, m->cfg.rope_dim,
+            (float)m->cfg.rope_theta);
 }
 
 int qwen35_load_gguf(Qwen35Model *m, GgufFile *gf, const char *path, int64_t max_seq) {
@@ -169,9 +154,7 @@ int qwen35_load_gguf(Qwen35Model *m, GgufFile *gf, const char *path, int64_t max
       snprintf(name, sizeof(name), "blk.%ld.ssm_conv1d.weight", (long)l);
       const float *cw_raw = gguf_require_f32(gf, name, qkv_d * c->conv_k);
       float *cw_t = alloc64((size_t)c->conv_k * (size_t)qkv_d);
-      for (int64_t ch = 0; ch < qkv_d; ch++)
-        for (int64_t k = 0; k < c->conv_k; k++)
-          cw_t[k * qkv_d + ch] = cw_raw[ch * c->conv_k + k];
+      transpose_2d(cw_raw, cw_t, qkv_d, c->conv_k);
       lw->conv_weight = cw_t;
 
       snprintf(name, sizeof(name), "blk.%ld.ssm_conv1d.bias", (long)l);
@@ -349,8 +332,8 @@ void qwen35_forward(const Qwen35Model *m, Qwen35State *st,
       for (int64_t t = 0; t < N; t++) {
         for (int64_t h = 0; h < nvh; h++) {
           float g_val = lw->ssm_a[h] * softplus_s(a_raw[t * nvh + h] + lw->dt_bias[h]);
-          g_hm[h * N + t]    = (N == 1) ? expf(g_val) : g_val;
-          beta_hm[h * N + t] = sigmoid_s(b_raw[t * nvh + h]);
+          g_hm[h * N + t]    = (N == 1) ? fast_exp_s(g_val) : g_val;
+          beta_hm[h * N + t] = fast_sigmoid_f32(b_raw[t * nvh + h]);
         }
       }
 

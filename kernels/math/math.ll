@@ -9,6 +9,36 @@ declare float @llvm.minnum.f32(float, float)
 declare float @llvm.maxnum.f32(float, float)
 declare float @llvm.fmuladd.f32(float, float, float)
 
+define float @fast_log_f32(float %x) #0 {
+  %bits       = bitcast float %x to i32
+  %exp_raw    = lshr i32 %bits, 23
+  %exp_masked = and i32 %exp_raw, 255
+  %e_i32      = sub nsw i32 %exp_masked, 127
+  %e          = sitofp i32 %e_i32 to float
+
+  ; Normalize mantissa m into [1.0, 2.0)
+  %mant_bits  = and i32 %bits, 8388607        ; 0x007FFFFF
+  %m_bits     = or i32 %mant_bits, 1065353216 ; 0x3F800000 (1.0f)
+  %m          = bitcast i32 %m_bits to float
+
+  ; Reduce to u = (m - 1) / (m + 1) in [0, 1/3], ln(m) = 2 * u * (1 + u^2/3 + u^4/5 + u^6/7 + u^8/9)
+  %num        = fsub float %m, 1.0
+  %den        = fadd float %m, 1.0
+  %u          = fdiv float %num, %den
+  %u2         = fmul float %u, %u
+
+  %p0         = call float @llvm.fmuladd.f32(float %u2, float 0x3FBC71C720000000, float 0x3FC24924A0000000) ; 1/9, 1/7
+  %p1         = call float @llvm.fmuladd.f32(float %u2, float %p0, float 0x3FC99999A0000000)                  ; + 1/5
+  %p2         = call float @llvm.fmuladd.f32(float %u2, float %p1, float 0x3FD5555560000000)                  ; + 1/3
+  %p3         = call float @llvm.fmuladd.f32(float %u2, float %p2, float 1.0)                                 ; + 1
+  %u2x        = fmul float %u, 2.0
+  %ln_m       = fmul float %u2x, %p3
+
+  ; ln(x) = e * ln(2) + ln(m)
+  %res        = call float @llvm.fmuladd.f32(float %e, float 0x3FE62E4300000000, float %ln_m)
+  ret float %res
+}
+
 define float @fast_exp_s(float %x) #0 {
 entry:
   ; Upper bound rounds to 88.37625885 -> n <= 127, biased <= 254 (never +inf)
@@ -126,16 +156,111 @@ define  <8 x float> @clamp_v8f32(<8 x float> %x, float %lo, float %hi) #0 {
   ret <8 x float> %t2
 }
 
+define float @clamp_f32(float %x, float %lo, float %hi) #0 {
+  %c_lo = fcmp olt float %x, %lo
+  %t1   = select i1  %c_lo, float %lo, float %x
+  %c_hi = fcmp ogt float %t1, %hi
+  %t2   = select i1 %c_hi, float %hi, float %t1
+  ret float %t2
+}
 
 define <8 x float> @fast_sigmoid_v8f32(<8 x float> %g) #0 {
   %ng    = fneg <8 x float> %g
   %ng_c  = call <8 x float> @clamp_v8f32(<8 x float> %ng, float -80.0, float 80.0)
   %ex    = call <8 x float> @fast_exp_v8f32(<8 x float> %ng_c)
-  %one_i = insertelement <8 x float> poison, float 1.0, i32 0
-  %one_v = shufflevector <8 x float> %one_i, <8 x float> poison, <8 x i32> zeroinitializer
-  %den   = fadd <8 x float> %one_v, %ex
-  %sig   = fdiv <8 x float> %one_v, %den
+  %den   = fadd <8 x float> %ex, splat (float 1.0)
+  %sig   = fdiv <8 x float> splat (float 1.0), %den
   ret <8 x float> %sig
 }
+
+define float @fast_sigmoid_f32(float %g) #0 {
+  %ng    = fneg float %g
+  %ng_c  = call float @clamp_f32(float %ng, float -80.0, float 80.0)
+  %ex    = call float @fast_exp_s(float %ng_c)
+  %den   = fadd float %ex,  1.0
+  %sig   = fdiv float 1.0, %den
+  ret float %sig
+}
+
+define { <8 x float>, <8 x float> } @fast_sincos_v8(<8 x float> %vtheta) {
+  
+  %ftheta    = fmul <8 x float> %vtheta, splat (float 0x1.45f306p-2) ; 1/PI
+  %n         = call <8 x float> @llvm.roundeven.v8f32(<8 x float> %ftheta)
+  %r0        = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %n, <8 x float> splat (float -0x1.92p+1), <8 x float> %vtheta)
+  %r1        = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %n, <8 x float> splat (float -0x1.fb5444p-11), <8 x float> %r0)
+
+  
+  %x2        = fmul <8 x float> %r1, %r1
+  %x4        = fmul <8 x float> %x2, %x2
+  %x6        = fmul <8 x float> %x4, %x2
+
+  ; sin(r1) polynomial
+  %s.a2      = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %x2, <8 x float> splat (float -1.66666666666666019037e-01), <8 x float> splat (float 1.0))
+  %s.a4      = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %x4, <8 x float> splat (float  8.33333333332248946124e-03), <8 x float> %s.a2)
+  %s.a6      = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %x6, <8 x float> splat (float -1.98412698298579493134e-04), <8 x float> %s.a4)
+  %usin      = fmul <8 x float> %r1, %s.a6
+
+  ; cos(r1) polynomial
+  %c.a2      = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %x2, <8 x float> splat (float -5.00000000000000000000e-01), <8 x float> splat (float 1.0))
+  %c.a4      = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %x4, <8 x float> splat (float  4.16666666666666054429e-02), <8 x float> %c.a2)
+  %ucos      = call <8 x float> @llvm.fmuladd.v8f32(<8 x float> %x6, <8 x float> splat (float -1.38888888888741095749e-03), <8 x float> %c.a4)
+
+  ; Shared quadrant sign flip
+  %n_i32     = fptosi <8 x float> %n to <8 x i32>
+  %sign_mask = shl <8 x i32> %n_i32, splat (i32 31)
+
+  %usin_i32  = bitcast <8 x float> %usin to <8 x i32>
+  %sin_i32   = xor <8 x i32> %usin_i32, %sign_mask
+  %sin_res   = bitcast <8 x i32> %sin_i32 to <8 x float>
+
+  %ucos_i32  = bitcast <8 x float> %ucos to <8 x i32>
+  %cos_i32   = xor <8 x i32> %ucos_i32, %sign_mask
+  %cos_res   = bitcast <8 x i32> %cos_i32 to <8 x float>
+
+  %pair0     = insertvalue { <8 x float>, <8 x float> } poison, <8 x float> %sin_res, 0
+  %pair1     = insertvalue { <8 x float>, <8 x float> } %pair0, <8 x float> %cos_res, 1
+  ret { <8 x float>, <8 x float> } %pair1
+}
+
+define { float, float } @fast_sincos_s(float %vtheta) {
+  
+  %ftheta    = fmul float %vtheta,  0x1.45f306p-2 ; 1/PI
+  %n         = call float @llvm.roundeven.f32(float %ftheta)
+  %r0        = call float @llvm.fmuladd.f32(float %n, float -0x1.92p+1, float %vtheta)
+  %r1        = call float @llvm.fmuladd.f32(float %n, float -0x1.fb5444p-11, float %r0)
+
+  
+  %x2        = fmul float %r1, %r1
+  %x4        = fmul float %x2, %x2
+  %x6        = fmul float %x4, %x2
+
+  ; sin(r1) polynomial
+  %s.a2      = call float @llvm.fmuladd.f32(float %x2, float -1.66666666666666019037e-01, float 1.0)
+  %s.a4      = call float @llvm.fmuladd.f32(float %x4, float  8.33333333332248946124e-03, float %s.a2)
+  %s.a6      = call float @llvm.fmuladd.f32(float %x6, float -1.98412698298579493134e-04, float %s.a4)
+  %usin      = fmul float %r1, %s.a6
+
+  ; cos(r1) polynomial
+  %c.a2      = call float @llvm.fmuladd.f32(float %x2, float -5.00000000000000000000e-01, float 1.0)
+  %c.a4      = call float @llvm.fmuladd.f32(float %x4, float 4.16666666666666054429e-02, float %c.a2)
+  %ucos      = call float @llvm.fmuladd.f32(float %x6, float -1.38888888888741095749e-03, float %c.a4)
+
+  ; Shared quadrant sign flip
+  %n_i32     = fptosi float %n to i32
+  %sign_mask = shl i32 %n_i32,  31
+
+  %usin_i32  = bitcast float %usin to i32
+  %sin_i32   = xor i32 %usin_i32, %sign_mask
+  %sin_res   = bitcast i32 %sin_i32 to float
+
+  %ucos_i32  = bitcast float %ucos to i32
+  %cos_i32   = xor i32 %ucos_i32, %sign_mask
+  %cos_res   = bitcast i32 %cos_i32 to float
+
+  %pair0     = insertvalue { float, float } poison, float %sin_res, 0
+  %pair1     = insertvalue { float, float } %pair0, float %cos_res, 1
+  ret { float, float } %pair1
+}
+
 
 attributes #0 = { "target-features"="+avx2,+fma" }
